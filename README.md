@@ -70,3 +70,14 @@ Use `sim.run(until=completion)` when a workload must finish. SimPy raises if the
 ## Inspect native thread contention
 
 Run `python examples/observe_host.py` to inspect real Python threads while virtual work proceeds. The optional [host observer](docs/host.md) separates lock waits, lock holds and thread CPU time. Use `live_snapshot()` for running calls and `drain()` for completed records. No host timing changes the simulation clock.
+
+## Run independent scripts in parallel
+
+```sh
+gpu-sim-queue -j 4 --out traces/sweep --manifest examples/queue.json
+gpu-sim-queue -j 2 --out traces/scripts examples/pipeline.py examples/observe_host.py
+```
+
+Use a new output directory for each invocation. The queue fills a slot as soon as a process finishes. Each task has its own log and exit status. See [local queues](docs/queue.md) for parameter grids, working directories and output paths.
+
+A single simulation still advances one clock. The [optional replay index](docs/lookahead.md) speeds up repeated queries about future cache hits and memory demand.

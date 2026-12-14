@@ -18,13 +18,15 @@ def _seconds(value: float) -> float:
     return float(value)
 
 
-@dataclass
+@dataclass(slots=True)
 class _Job:
     devices: tuple[Device, ...]
     duration: float
     queued: float
     fields: dict
     done: simpy.Event
+    waiting: int = 0
+    successors: list[_Job] | None = None
 
 
 class Simulation:
@@ -33,8 +35,7 @@ class Simulation:
     def __init__(self, *, trace: Callable[[dict], None] | None = None):
         self.env = simpy.Environment()
         self._trace = trace
-        self._waiting: list[_Job] = []
-        self._busy: set[Device] = set()
+        self._tails: dict[Device, _Job] = {}
         self._ids = count()
 
     @property
@@ -56,40 +57,43 @@ class Simulation:
     ) -> simpy.Event:
         """Acquire all requested GPUs atomically. Disjoint jobs can run concurrently."""
         devices = tuple(devices)
-        if not devices or len(set(devices)) != len(devices):
+        if not devices or (len(devices) > 1 and len(set(devices)) != len(devices)):
             raise ValueError("expected one or more distinct devices")
         if any(d.sim is not self for d in devices):
             raise ValueError("all devices must belong to this simulation")
         duration = _seconds(duration_s)
         meta = dict(fields, op=op, devices=[d.name for d in devices], job_id=next(self._ids))
         done = self.env.event()
-        self._waiting.append(_Job(devices, duration, self.now, meta, done))
+        job = _Job(devices, duration, self.now, meta, done)
+        # One dependency per device. Successors are appended in submission order,
+        # including when two gangs share multiple devices.
+        for device in devices:
+            previous = self._tails.get(device)
+            self._tails[device] = job
+            if previous is not None:
+                if previous.successors is None:
+                    previous.successors = []
+                previous.successors.append(job)
+                job.waiting += 1
         self.emit("compute.queued", **meta)
-        self._dispatch()
+        if not job.waiting:
+            self.env.process(self._execute(job))
         return done
-
-    def _dispatch(self) -> None:
-        # Keep FIFO order on each device, including earlier jobs waiting for a gang.
-        blocked = self._busy.copy()
-        pending = []
-        for job in self._waiting:
-            if blocked.isdisjoint(job.devices):
-                self._busy.update(job.devices)
-                self.env.process(self._execute(job))
-            else:
-                pending.append(job)
-            blocked.update(job.devices)
-        self._waiting = pending
 
     def _execute(self, job: _Job):
         self.emit("compute.start", **dict(job.fields, queue_s=self.now - job.queued))
         yield self.env.timeout(job.duration)
-        self._busy.difference_update(job.devices)
         for device in job.devices:
             device.busy_s += job.duration
+            if self._tails[device] is job:
+                del self._tails[device]
         self.emit("compute.end", **dict(job.fields, duration_s=job.duration))
         job.done.succeed()
-        self._dispatch()
+        if job.successors:
+            for successor in job.successors:
+                successor.waiting -= 1
+                if not successor.waiting:
+                    self.env.process(self._execute(successor))
 
 
 class Device:

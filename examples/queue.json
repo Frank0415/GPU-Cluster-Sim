@@ -1,0 +1,11 @@
+[
+  {
+    "name": "{backend}-prefetch-{depth}",
+    "argv": ["{python}", "pipeline.py", "--backend", "{backend}", "--prefetch", "{depth}", "--trace", "{job_dir}/events.jsonl"],
+    "matrix": {"backend": ["sglang", "vllm"], "depth": [0, 2]}
+  },
+  {
+    "name": "ram-only",
+    "argv": ["{python}", "pipeline.py", "--no-ssd", "--cached", "0", "2"]
+  }
+]

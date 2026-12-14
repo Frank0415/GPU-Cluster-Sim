@@ -70,3 +70,22 @@ def test_invalid_inputs_and_unfinished_wait():
         Link(sim, "ok", 1).transfer(-1, "x")
     with pytest.raises(RuntimeError):
         sim.run(until=sim.env.event())
+
+
+def test_simultaneous_gang_release_preserves_submission_order():
+    events = []
+    sim = Simulation(trace=events.append)
+    a, b, c = [Device(sim, x) for x in "abc"]
+    sim.compute([c, b, a], 1, "leader")
+    sim.compute([a, b], 2, "pair")
+    c.run(1, "single")
+    sim.compute([b, c], 1, "join")
+    sim.run()
+    assert [(r["op"], r["time_s"]) for r in events if r["kind"] == "compute.start"] == [
+        ("leader", 0),
+        ("pair", 1),
+        ("single", 1),
+        ("join", 3),
+    ]
+    assert sim.now == 4
+    assert [d.busy_s for d in (a, b, c)] == [3, 4, 3]

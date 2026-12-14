@@ -165,9 +165,10 @@ class TieredStore:
         return self._key_locks[key]
 
     def _locked(self, operation, key, *args):
-        with self._lock(key).request() as request:
+        lock = self._lock(key)
+        with lock.request() as request:
             # A granted request owns the key even before its process resumes.
-            if operation == self._get:
+            if self.spill and operation == self._get:
                 self._reads[request] = self.env.event()
             try:
                 yield request
@@ -176,6 +177,9 @@ class TieredStore:
                 done = self._reads.pop(request, None)
                 if done is not None:
                     done.succeed()
+                # No successor can arrive until SimPy resumes another process.
+                if key not in self._objects and not lock.queue:
+                    del self._key_locks[key]
 
     def _transfer(self, tier, size, operation, key):
         link = self._links[tier]
@@ -241,7 +245,7 @@ class TieredStore:
             else:
                 raise RuntimeError(f"insufficient {tier} capacity for {key} ({size} bytes)")
         self._used[tier] += size
-        if tier == "dram":
+        if self.spill and tier == "dram":
             self._writing.add(key)
 
     def _publish(self, key):

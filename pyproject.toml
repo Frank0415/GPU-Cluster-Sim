@@ -10,7 +10,11 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["simpy>=4.1,<5"]
 
+[project.scripts]
+gpu-sim-queue = "gpu_cluster_sim.queue:main"
+
 [project.optional-dependencies]
+lookahead = ["numpy>=1.23"]
 sync = ["greenlet>=3.1"]
 test = ["pytest>=8", "ruff>=0.11"]
 

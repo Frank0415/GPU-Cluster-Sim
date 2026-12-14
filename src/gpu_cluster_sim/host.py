@@ -150,13 +150,11 @@ class HostObserver:
         self._publish(row)
 
     def _publish(self, row):
-        with suppress(Exception):
-            row.update(
-                clock="host",
-                pid=os.getpid(),
-                thread_id=threading.get_ident(),
-                thread_name=threading.current_thread().name,
-            )
+        try:
+            row["clock"] = "host"
+            row["pid"] = os.getpid()
+            row["thread_id"] = threading.get_ident()
+            row["thread_name"] = threading.current_thread().name
             threshold = self.stack_threshold_ns
             longest = max(row["wait_ns"], row["hold_ns"]) if "wait_ns" in row else row["wall_ns"]
             if threshold is not None and longest >= threshold:
@@ -168,9 +166,10 @@ class HostObserver:
                 if len(self._rows) == self._rows.maxlen:
                     self.dropped += 1
                 self._rows.append(row)
-            return
-        with self._guard:
-            self.dropped += 1
+        except Exception:  # noqa: BLE001
+            # Instrumentation must never replace an application exception.
+            with self._guard:
+                self.dropped += 1
 
     def snapshot(self) -> list[dict]:
         """Copy completed measurements in publication order."""
