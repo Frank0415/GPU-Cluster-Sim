@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gpu-cluster-sim"
+version = "0.1.0"
+description = "Discrete-event simulation of GPU inference, distributed training and tiered storage"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["simpy>=4.1,<5"]
+
+[project.optional-dependencies]
+sync = ["greenlet>=3.1"]
+test = ["pytest>=8", "ruff>=0.11"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
