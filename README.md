@@ -1,15 +1,31 @@
 # GPU Cluster Sim
 
-GPU Cluster Sim runs Python workloads in virtual time. Devices schedule exclusive compute jobs. Links share bandwidth among overlapping transfers.
+Run a Python scheduler against virtual GPUs, links, DRAM and SSDs. A SimPy clock jumps to the next event. Your code decides what to submit and when. Measured operation costs can change the timing without fixing the order of work.
 
-Install with Python 3.10 or newer and run the tests.
+The package runs on a CPU with Python 3.10 or newer. It needs no model weights, CUDA installation or running inference service.
+
+## Run a pipeline
 
 ```sh
-python -m pip install -e '.[test]'
-python -m pytest
+git clone https://github.com/Frank0415/GPU-Cluster-Sim.git
+cd GPU-Cluster-Sim
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[sync,test]'
+python examples/pipeline.py --backend vllm --trace events.jsonl
+python examples/pipeline.py --backend sglang --tp 2 --ranks 4 --colocate
+python -m pytest -q
 ```
 
-## Submit concurrent operations
+The [example controller](examples/pipeline.py) submits up to four requests, stores each result and trains on the results in submission order. After an optimizer step it releases the object and submits another request. Inference uploads, training downloads and collectives share a link.
+
+The default example finishes eight steps with 1,344 tokens. Both storage tiers end empty. Increase `--dram-mib` to 64 to avoid spills, or set `--window 1` to remove producer lookahead. Use a new path for each trace. Each JSON line records a virtual timestamp, event kind and operation fields.
+
+**The bundled timings are synthetic.** The two serving adapters use the same batching model. Their results cannot rank real inference engines. Supply a separate [timing CSV](docs/calibration.md) for each hardware and workload configuration.
+
+## Connect a controller
+
+Each operation returns a SimPy event. Share the same device or link object across clients to model contention. Resources with different instances are independent, even when their names match.
 
 ```python
 from gpu_cluster_sim import Device, Link, Simulation
@@ -17,10 +33,25 @@ from gpu_cluster_sim import Device, Link, Simulation
 sim = Simulation(trace=print)
 gpus = [Device(sim, f"gpu{i}") for i in range(2)]
 nic = Link(sim, "fabric", bandwidth_Bps=10_000_000_000)
-sim.compute(gpus, 0.08, "forward")
-nic.transfer(200_000_000, "prefetch")
-sim.run()
-assert sim.now == 0.08
+
+
+def controller():
+    forward = sim.compute(gpus, 0.08, "forward")
+    prefetch = nic.transfer(200_000_000, "prefetch")
+    yield sim.env.all_of([forward, prefetch])
+    return sim.now
+
+
+assert sim.run(until=sim.env.process(controller())) == 0.08
 ```
 
-Times are in seconds. Transfer sizes are in bytes. Bandwidth is in bytes per second.
+Times are in seconds. Transfer sizes are in bytes. Compute acquires the entire GPU group together. Requests sharing a GPU follow submission order. A link charges each request its startup latency, then shares bandwidth equally among active transfers.
+
+| Component | Supported behavior | Scope |
+| --- | --- | --- |
+| [Inference](docs/inference.md) | vLLM and SGLang request formats, continuous batching, KV reservation, tensor-parallel groups | Placeholder tokens, no engine internals |
+| [Training](docs/training.md) | PyTorch module metadata, microbatches, FSDP gathers and gradient reduction | Phase barriers and aggregate traffic, no numerical training |
+| [Storage](docs/storage.md) | Mooncake-style buffer calls, leases, spill and restore | Metadata and transfer costs, no payloads or native services |
+| [Synchronous Python](docs/sync.md) | Inject a clock and blocking-style waits into existing control code | Explicit cooperative waits only |
+
+Use `sim.run(until=completion)` when a workload must finish. SimPy raises if the event queue empties before that completion. A bare `sim.run()` stops when the queue empties, including when tasks are waiting on unsignaled events. For recurring timers, run to a virtual deadline and inspect the trace.

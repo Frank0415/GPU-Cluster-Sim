@@ -1,0 +1,10 @@
+op,units,duration_s
+prefill,1,0.0001
+prefill,1024,0.014
+decode,1,0.001
+decode,16,0.003
+forward,1,0.0001
+forward,1024,0.016
+backward,1,0.0002
+backward,1024,0.032
+optimizer,1,0.001
