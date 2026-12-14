@@ -21,6 +21,15 @@ The [example controller](examples/pipeline.py) submits up to four requests, stor
 
 The default example finishes eight steps with 1,344 tokens. Both storage tiers end empty. Increase `--dram-mib` to 64 to avoid spills, or set `--window 1` to remove producer lookahead. Use a new path for each trace. Each JSON line records a virtual timestamp, event kind and operation fields.
 
+Use `--no-ssd` or `--ssd-mib 0` for a DRAM-only run. The controller reserves space before starting inference and waits for training to release a batch when the next result would exceed capacity. Each result must fit in DRAM on its own.
+
+```sh
+python examples/pipeline.py --no-ssd --cached 0 2 --prefetch 2
+python examples/pipeline.py --window 6 --prefetch 2 --trace reads.jsonl
+```
+
+`--cached` marks zero-based batch indices as precomputed. Those batches still incur a storage write and download but skip inference and upload. `--prefetch N` starts downloads for up to N future batches in the window while training consumes the current batch. The default is zero. Training always follows input order.
+
 **The bundled timings are synthetic.** The two serving adapters use the same batching model. Their results cannot rank real inference engines. Supply a separate [timing CSV](docs/calibration.md) for each hardware and workload configuration.
 
 ## Connect a controller
