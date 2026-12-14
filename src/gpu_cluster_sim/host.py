@@ -7,7 +7,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -173,11 +173,35 @@ class HostObserver:
             rows = self._rows.copy()
         return [dict(r, stack=r["stack"].copy()) if "stack" in r else r.copy() for r in rows]
 
-    def write_jsonl(self, path: str | Path) -> None:
-        """Write completed measurements to a new file outside observed locks."""
+    def method_stats(self, name: str) -> dict:
+        """Summarize completed calls over the first start to last finish interval."""
+        rows = [r for r in self.snapshot() if r["kind"] == "host.method" and r["name"] == name]
+        if not rows:
+            raise KeyError(name)
+        elapsed = max(r["end_ns"] for r in rows) - min(r["start_ns"] for r in rows)
+        wall = sum(r["wall_ns"] for r in rows)
+        cpu = sum(r["cpu_ns"] for r in rows)
+        units = sum(r["units"] for r in rows)
+        return {
+            "calls": len(rows),
+            "failed": sum(not r["ok"] for r in rows),
+            "units": units,
+            "elapsed_ns": elapsed,
+            "wall_ns": wall,
+            "cpu_ns": cpu,
+            "cpu_fraction": cpu / wall if wall else None,
+            "units_per_s": units * 1e9 / elapsed if elapsed else None,
+        }
+
+    def write_jsonl(self, path: str | Path, *, virtual_events: Iterable[dict] = ()) -> None:
+        """Export two explicitly labeled clock domains without aligning their origins."""
         if _state.depth:
             raise RuntimeError("export after releasing observed locks")
         with Path(path).open("x", encoding="utf-8") as stream:
+            for event in virtual_events:
+                if "time_s" not in event or event.get("clock", "virtual") != "virtual":
+                    raise ValueError("expected virtual events with time_s")
+                stream.write(json.dumps(dict(event, clock="virtual")) + "\n")
             stream.writelines(json.dumps(row) + "\n" for row in self.snapshot())
 
 

@@ -212,3 +212,44 @@ def test_live_snapshot_is_empty_after_failure():
         with pytest.raises(ValueError):
             obs.submit(pool, "bad", int, "invalid").result(timeout=5)
         assert obs.live_snapshot() == []
+
+
+def test_throughput_uses_the_elapsed_interval_not_summed_spans(monkeypatch):
+    stamps = iter([(0, 0), (1, 1), (4, 2), (5, 3), (7, 5), (10, 6)])
+    monkeypatch.setattr(host, "_stamp", lambda: next(stamps))
+    obs = HostObserver()
+    with obs.measure("work", units=2), obs.measure("work", units=3):
+        pass
+    with pytest.raises(ValueError), obs.measure("work", units=9):
+        raise ValueError
+    assert obs.method_stats("work") == {
+        "calls": 3,
+        "failed": 1,
+        "units": 5,
+        "elapsed_ns": 10,
+        "wall_ns": 11,
+        "cpu_ns": 5,
+        "cpu_fraction": 5 / 11,
+        "units_per_s": 5e8,
+    }
+    with pytest.raises(KeyError):
+        obs.method_stats("missing")
+
+
+def test_export_keeps_clock_domains_separate(tmp_path):
+    virtual = []
+    sim = Simulation(trace=virtual.append)
+    sim.run(sim.env.timeout(30))
+    sim.emit("ready")
+    obs = HostObserver(stack_threshold_ns=0)
+    with obs.measure("update"):
+        pass
+    output = tmp_path / "combined.jsonl"
+    obs.write_jsonl(output, virtual_events=virtual)
+    event, call = map(json.loads, output.read_text().splitlines())
+    assert event == {"clock": "virtual", "time_s": 30, "kind": "ready"}
+    assert "clock" not in virtual[0]
+    assert call["clock"] == "host" and "time_s" not in call
+    assert any("in test_export_keeps_clock_domains_separate" in loc for loc in call["stack"])
+    with pytest.raises(FileExistsError):
+        obs.write_jsonl(output)
