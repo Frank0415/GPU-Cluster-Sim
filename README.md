@@ -55,3 +55,7 @@ Times are in seconds. Transfer sizes are in bytes. Compute acquires the entire G
 | [Synchronous Python](docs/sync.md) | Inject a clock and blocking-style waits into existing control code | Explicit cooperative waits only |
 
 Use `sim.run(until=completion)` when a workload must finish. SimPy raises if the event queue empties before that completion. A bare `sim.run()` stops when the queue empties, including when tasks are waiting on unsignaled events. For recurring timers, run to a virtual deadline and inspect the trace.
+
+## Inspect native thread contention
+
+Run `python examples/observe_host.py` to inspect real Python threads while virtual work proceeds. The optional [host observer](docs/host.md) separates lock waits, lock holds and thread CPU time. Use `live_snapshot()` for running calls and `drain()` for completed records. No host timing changes the simulation clock.
