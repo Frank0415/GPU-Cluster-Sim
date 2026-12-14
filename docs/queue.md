@@ -1,6 +1,21 @@
 # Local simulation queues
 
-Run `gpu-sim-queue` or `python -m gpu_cluster_sim.queue` in the environment where you installed this package. Give it a new `--out` directory. By default it runs up to one child per CPU available to the current process. Use `-j` to limit concurrency for memory-heavy jobs. It sets OpenMP, OpenBLAS, MKL and NumExpr to one thread per child unless a job overrides them.
+Run `gpu-sim-queue` or `python -m gpu_cluster_sim.queue` in the environment where you installed this package. Give it a new `--out` directory. Use `-j` to limit concurrent jobs, especially for memory-heavy workloads. By default the queue fills up to one slot per selected CPU.
+
+## CPU allocation
+
+On Linux, one job gets the entire pool. Multiple jobs split it into disjoint sets differing by at most one CPU. The queue interleaves CPUs ranked by kernel capacity to distribute faster cores across jobs. A replacement takes the freed slot. As the queue drains, it updates the affinity of remaining jobs, including threads and child processes in their original sessions. Use one queue invocation for jobs that should share a pool. Separate invocations allocate independently.
+
+- `--cpus auto` respects an existing restricted affinity mask. On an unrestricted host with at least three capacity tiers (successive drops greater than 8% in Linux cpu_capacity), it leaves up to two CPUs from the lowest tier for other work. If capacity data is unavailable, it uses all allowed CPUs.
+- `--cpus 0-13` requests exactly 14 logical CPUs. Use `--cpus all` for all allowed CPUs, or set `GPU_SIM_CPUS` to supply a default. Affinity changes apply only to the queue jobs. On systems without Linux affinity, only launch-time thread budgets apply.
+
+```sh
+gpu-sim-queue --cpus 0-13 -j 2 --manifest examples/queue.json --out traces/pairs
+```
+
+`SIM_CPU_IDS` and `SIM_CPU_COUNT` describe the initial allocation. The queue sets OpenMP, OpenBLAS, MKL and NumExpr thread counts to that share unless overridden in the manifest. For the live allocation use `os.sched_getaffinity(0)` or the `cpus` and `allocations` fields in `summary.json`. Running libraries with fixed thread pools do not automatically add workers. A single event clock is serial. Eligible single-threaded Linux jobs render independent report scenes in parallel using the affinity available at render time.
+
+## Job inputs
 
 Direct arguments are Python scripts or Bash scripts ending in `.sh`. They inherit the current directory. For different flags, interpreters or code versions, pass one or more `--manifest` files. The [example](../examples/queue.json) runs four parameter combinations plus a separate RAM-only control.
 

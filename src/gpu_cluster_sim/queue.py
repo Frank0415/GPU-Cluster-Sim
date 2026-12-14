@@ -14,6 +14,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+from .cpus import cpu_pool, inherit_mask, resize_session
 from .fingerprint import queue_index
 
 
@@ -64,7 +65,9 @@ def expand(entries, root: Path):
             )
 
 
-def run(jobs: list[Job], output: Path, limit: int) -> int:
+def run(jobs: list[Job], output: Path, limit: int, *, cpus: str = "auto") -> int:
+    pool = cpu_pool(cpus)
+    limit = min(limit, len(pool))
     if limit < 1:
         raise ValueError("job count must be positive")
     output = output.resolve()
@@ -73,14 +76,19 @@ def run(jobs: list[Job], output: Path, limit: int) -> int:
     active = {}
     rows = [{"name": j.name, "directory": f"{i:04d}", "state": "queued"} for i, j in pending]
     summary = output / "summary.json"
-    defaults = dict(
-        os.environ,
-        OMP_NUM_THREADS="1",
-        OPENBLAS_NUM_THREADS="1",
-        MKL_NUM_THREADS="1",
-        NUMEXPR_NUM_THREADS="1",
-        PYTHONUNBUFFERED="1",
+    libraries = (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
     )
+
+    masks = []
+
+    def placed(i, mask):
+        rows[i]["cpus"] = mask
+        rows[i].setdefault("allocations", []).append(mask)
+        print(f"[{i:04d}] {jobs[i].name} CPUs {','.join(map(str, mask))}", flush=True)
 
     def save():
         tmp = summary.with_suffix(".tmp")
@@ -103,7 +111,21 @@ def run(jobs: list[Job], output: Path, limit: int) -> int:
                     del active[i]
                     finish(i, rc, started)
                     changed = True
-            while pending and len(active) < limit:
+            slots = min(limit, len(active) + len(pending))
+            if slots != len(masks):
+                # Stride across the ranked pool to spread fast cores evenly.
+                masks = [sorted(pool[slot::slots]) for slot in range(slots)]
+                for mask, (i, (proc, _)) in zip(masks, active.items()):
+                    if rows[i]["cpus"] != mask:
+                        resize_session(proc.pid, mask)
+                        placed(i, mask)
+                        changed = True
+            # Refill a vacant slot without moving its neighbours.
+            free = []
+            if len(active) < slots:
+                busy = {tuple(rows[i]["cpus"]) for i in active}
+                free = [mask for mask in masks if tuple(mask) not in busy]
+            for mask in free:
                 i, job = pending.popleft()
                 folder = output / rows[i]["directory"]
                 folder.mkdir()
@@ -114,24 +136,35 @@ def run(jobs: list[Job], output: Path, limit: int) -> int:
                     .replace("{python}", sys.executable)
                     for a in job.argv
                 ]
-                env = {**defaults, **job.env, "SIM_OUTPUT_DIR": str(dest)}
+                threads = str(len(mask))
+                env = {
+                    **os.environ,
+                    "PYTHONUNBUFFERED": "1",
+                    **dict.fromkeys(libraries, threads),
+                    **job.env,
+                    "SIM_OUTPUT_DIR": str(dest),
+                    "SIM_CPU_COUNT": threads,
+                    "SIM_CPU_IDS": ",".join(map(str, mask)),
+                }
                 started = time.monotonic()
                 with (folder / "run.log").open("xb") as log:
                     try:
-                        proc = subprocess.Popen(
-                            argv,
-                            cwd=job.cwd,
-                            env=env,
-                            stdin=subprocess.DEVNULL,
-                            stdout=log,
-                            stderr=subprocess.STDOUT,
-                            start_new_session=os.name == "posix",
-                        )
+                        with inherit_mask(mask):
+                            proc = subprocess.Popen(
+                                argv,
+                                cwd=job.cwd,
+                                env=env,
+                                stdin=subprocess.DEVNULL,
+                                stdout=log,
+                                stderr=subprocess.STDOUT,
+                                start_new_session=os.name == "posix",
+                            )
                     except (OSError, ValueError) as exc:
                         log.write(str(exc).encode())
                         finish(i, 127, started)
                     else:
                         active[i] = (proc, started)
+                        placed(i, mask)
                         rows[i].update(state="running", pid=proc.pid)
                         print(f"[{i:04d}] {job.name} started pid={proc.pid}", flush=True)
                 changed = True
@@ -185,13 +218,17 @@ def main():
         "-j",
         "--jobs",
         type=int,
-        default=len(os.sched_getaffinity(0))
-        if hasattr(os, "sched_getaffinity")
-        else os.cpu_count() or 1,
+        default=None,
+        help="maximum concurrent jobs (default: one per selected CPU)",
+    )
+    parser.add_argument(
+        "--cpus",
+        default=os.environ.get("GPU_SIM_CPUS", "auto"),
+        help="auto, all, or a Linux CPU list such as 0-7,10,12",
     )
     parser.add_argument("--out", type=Path, required=True, help="new log and results directory")
     args = parser.parse_args()
-    if args.jobs < 1 or not (args.scripts or args.manifest):
+    if (args.jobs is not None and args.jobs < 1) or not (args.scripts or args.manifest):
         parser.error("provide scripts or a manifest and a positive job count")
     jobs = [
         Job(
@@ -211,7 +248,7 @@ def main():
                     manifest.resolve().parent,
                 )
             )
-        return run(jobs, args.out, args.jobs)
+        return run(jobs, args.out, args.jobs or len(jobs), cpus=args.cpus)
     except (TypeError, ValueError, OSError) as exc:
         parser.error(str(exc))
     except KeyboardInterrupt:

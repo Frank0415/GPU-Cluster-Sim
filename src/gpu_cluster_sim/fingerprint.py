@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import html
+import multiprocessing as mp
+import os
+import sys
 from base64 import b64encode
 from bisect import bisect_left, bisect_right
 from collections import Counter
+from pathlib import Path
 
 COLORS = {
     "train": "#2666be",
@@ -163,6 +167,46 @@ def chart(report, start, end, title, events):
     return "".join(out)
 
 
+def _render_scene(report, times, task):
+    j, left, right = task
+    events = report.core[bisect_left(times, left) : bisect_right(times, right)]
+    svg = chart(report, left, right, f"Context {j:03}", events)
+    (report.directory / f"scene-{j:03}.svg").write_text(svg, encoding="utf-8")
+
+
+def _init_renderer(report, times):
+    # Read-only state inherited once, never serialized with each frame.
+    global _scene_report, _scene_times
+    _scene_report, _scene_times = report, times
+
+
+def _render_worker(task):
+    _render_scene(_scene_report, _scene_times, task)
+
+
+def _render_scenes(report, groups, times):
+    tasks = [(j, left, right) for j, (left, right, _) in enumerate(groups, 1)]
+    workers = 1
+    # A live simulation contains generators and cannot be pickled. Only fork
+    # from a single-threaded queue child, after the event log has closed.
+    if (
+        len(tasks) > 1
+        and os.getenv("SIM_CPU_COUNT")
+        and sys.platform == "linux"
+        and not mp.current_process().daemon
+        and len(list(Path("/proc/self/task").iterdir())) == 1
+    ):
+        workers = min(len(tasks), len(os.sched_getaffinity(0)))
+    if workers > 1:
+        with mp.get_context("fork").Pool(
+            workers, initializer=_init_renderer, initargs=(report, times)
+        ) as pool:
+            pool.map(_render_worker, tasks, chunksize=1)
+    else:
+        for task in tasks:
+            _render_scene(report, times, task)
+
+
 def render(report, duration):
     folder = report.directory
     events = report.core
@@ -170,19 +214,23 @@ def render(report, duration):
     radius = report.context_s or end / 30
     groups = scenes(events, radius, end)
 
-    def image(file, svg):
-        (folder / file).write_text(svg, encoding="utf-8")
-        return "data:image/svg+xml;base64," + b64encode(svg.encode()).decode("ascii")
+    def image(file):
+        return "data:image/svg+xml;base64," + b64encode((folder / file).read_bytes()).decode(
+            "ascii"
+        )
 
-    overview = image("overview.svg", chart(report, 0, end, "Run fingerprint", events))
+    (folder / "overview.svg").write_text(
+        chart(report, 0, end, "Run fingerprint", events), encoding="utf-8"
+    )
+    overview = image("overview.svg")
     contexts = []
     times = [e["time_s"] for e in events]
+    _render_scenes(report, groups, times)
     rows = []
     for j, (left, right, ids) in enumerate(groups, 1):
         file = f"scene-{j:03}.svg"
-        marks = events[bisect_left(times, left) : bisect_right(times, right)]
         contexts.append(
-            f'<template id="view-{j}"><img alt="Event context" src="{image(file, chart(report, left, right, f"Context {j:03}", marks))}"></template>'
+            f'<template id="view-{j}"><img alt="Event context" src="{image(file)}"></template>'
         )
         for i in ids:
             e = events[i]
@@ -256,8 +304,9 @@ def queue_index(output, rows):
                 + links
             )
         elapsed = f"{row['seconds']:.2f}s" if "seconds" in row else "—"
+        cpus = ",".join(map(str, row.get("cpus", []))) or "—"
         entries.append(
-            f"<tr><td>{directory}</td><td>{text(row['name'])}</td><td>{text(row['state'])}</td><td>{elapsed}</td><td>{links}</td></tr>"
+            f"<tr><td>{directory}</td><td>{text(row['name'])}</td><td>{text(row['state'])}</td><td>{cpus}</td><td>{elapsed}</td><td>{links}</td></tr>"
         )
     page = (
         """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -266,7 +315,7 @@ body{background:#f1f5f9;color:#193452;font:16px system-ui;margin:5vw auto;paddin
 table{background:white;width:100%;border-collapse:collapse}th,td{text-align:left;padding:14px;border-bottom:1px solid #dce4ed;overflow-wrap:anywhere}
 th{background:#193452;color:white}a{color:#1456aa}section{overflow:auto}
 </style><h1>Simulation queue</h1><section><table><thead><tr>
-<th>Job</th><th>Workload</th><th>State</th><th>Wall time</th><th>Inspect</th>
+<th>Job</th><th>Workload</th><th>State</th><th>CPUs</th><th>Wall time</th><th>Inspect</th>
 </tr></thead><tbody>"""
         + "".join(entries)
         + "</tbody></table></section>"

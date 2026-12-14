@@ -40,7 +40,7 @@ print(os.environ["OMP_NUM_THREADS"],os.environ["MODE"])
                 {
                     "name": "{case}",
                     "argv": ["{python}", "job.py", "{case}", "{out}"],
-                    "env": {"MODE": "{case}"},
+                    "env": {"MODE": "{case}", "OMP_NUM_THREADS": "1"},
                     "matrix": {"case": ["first", "second", "third"], "n": [1]},
                 }
             ]
@@ -145,3 +145,79 @@ def test_pipeline_queue_links_reports_and_logs(tmp_path):
     page = (out / "index.html").read_text()
     for name in ["0000/run.log", "0000/result/report/index.html", "0000/result/report/core.jsonl"]:
         assert name in page and (out / name).exists()
+
+
+def test_auto_pool_and_explicit_masks(monkeypatch):
+    import pytest
+
+    from gpu_cluster_sim import cpus
+
+    if not hasattr(os, "sched_getaffinity"):
+        pytest.skip("Linux affinity required")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(16)))
+    monkeypatch.setattr(os, "cpu_count", lambda: 16)
+    weights = [1005, 1024, 1005, 1005] + [726] * 8 + [651] * 4
+    monkeypatch.setattr(cpus, "_capacity", weights.__getitem__)
+    assert sorted(cpus.cpu_pool()) == list(range(14))
+    assert set(cpus.cpu_pool("all")) == set(range(16))
+    assert sorted(cpus.cpu_pool("1,3-5,15")) == [1, 3, 4, 5, 15]
+    with pytest.raises(ValueError):
+        cpus.cpu_pool("0,16")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(14)))
+    assert sorted(cpus.cpu_pool()) == list(range(14))
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(16)))
+    monkeypatch.setattr(cpus, "_capacity", lambda cpu: 1024)
+    assert cpus.cpu_pool() == list(range(16))
+
+
+def test_live_rebalance_reaches_threads_and_grandchildren(tmp_path):
+    import pytest
+
+    if not hasattr(os, "sched_getaffinity") or len(os.sched_getaffinity(0)) < 2:
+        pytest.skip("requires two Linux CPUs")
+    cpus = sorted(os.sched_getaffinity(0))[: min(5, len(os.sched_getaffinity(0)))]
+    short = tmp_path / "short.py"
+    long = tmp_path / "long.py"
+    short.write_text("""
+import time,os
+from pathlib import Path
+assert len(os.sched_getaffinity(0))==int(os.environ['SIM_CPU_COUNT'])
+deadline=time.monotonic()+6
+while not Path(__file__).with_name("ready").exists():
+    assert time.monotonic()<deadline
+    time.sleep(.02)
+""")
+    long.write_text("""
+import os, time, subprocess, sys, threading
+from pathlib import Path
+ready=Path(__file__).with_name("ready")
+initial=os.sched_getaffinity(0)
+assert sorted(initial)==list(map(int,os.environ["SIM_CPU_IDS"].split(",")))
+assert len(initial)==int(os.environ["OMP_NUM_THREADS"])==int(os.environ["SIM_CPU_COUNT"])
+if len(sys.argv)==1:
+    subprocess.run([sys.executable,__file__,"child"],check=True,timeout=10)
+else:
+    seen=[]
+    def watch():
+        ready.touch()
+        deadline=time.monotonic()+6
+        while os.sched_getaffinity(0)==initial:
+            assert time.monotonic()<deadline
+            time.sleep(.02)
+        seen.extend(sorted(os.sched_getaffinity(0)))
+    worker=threading.Thread(target=watch)
+    worker.start()
+    worker.join()
+    assert seen
+    print(*seen)
+print(*sorted(os.sched_getaffinity(0)))
+""")
+    out = tmp_path / "queue"
+    r = run(out, "--cpus", ",".join(map(str, cpus)), short, long)
+    assert r.returncode == 0, r.stderr
+    rows = json.loads((out / "summary.json").read_text())
+    first, second = [set(row["allocations"][0]) for row in rows]
+    assert first.isdisjoint(second) and first | second == set(cpus)
+    assert abs(len(first) - len(second)) <= 1
+    assert rows[1]["cpus"] == cpus
+    assert (out / "0001/run.log").read_text().splitlines() == [" ".join(map(str, cpus))] * 3

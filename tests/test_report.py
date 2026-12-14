@@ -88,3 +88,26 @@ def test_empty_and_existing_folder(tmp_path):
     with pytest.raises(FileExistsError), Report(tmp_path / "run"):
         Simulation()
     assert Simulation().report is None
+
+
+def test_queue_scene_workers_match_serial_output(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    if sys.platform != "linux" or len(os.sched_getaffinity(0)) < 2:
+        pytest.skip("requires two Linux CPUs")
+    for mode in ["serial", "queued"]:
+        if mode == "serial":
+            monkeypatch.delenv("SIM_CPU_COUNT", raising=False)
+        else:
+            monkeypatch.setenv("SIM_CPU_COUNT", "2")
+        with Report(tmp_path / mode, context_s=0.5) as report:
+            sim = Simulation()
+            gpu = Device(sim, "gpu")
+            for step in range(3):
+                sim.run(gpu.run(3, "forward"))
+                report.marker("step", str(step))
+    for name in ["overview.svg", "scene-001.svg", "scene-002.svg", "scene-003.svg", "index.html"]:
+        assert (tmp_path / "serial" / name).read_bytes() == (
+            tmp_path / "queued" / name
+        ).read_bytes()
