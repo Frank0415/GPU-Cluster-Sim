@@ -29,14 +29,20 @@ def _stamp():
     return time.perf_counter_ns(), time.thread_time_ns()
 
 
-def _stack():
+def _stack(frame=None):
     """Return caller locations without source text, arguments or frame references."""
-    frame = sys._getframe(1)
+    if frame is None:
+        frame = sys._getframe(1)
     locations = []
     while frame is not None and len(locations) < 12:
         code = frame.f_code
-        if code.co_filename != __file__:
-            locations.append(f"{code.co_filename}:{frame.f_lineno} in {code.co_name}")
+        if code.co_filename == __file__:
+            if code.co_name == "invoke":
+                break
+        else:
+            locations.append(
+                f"{os.path.basename(code.co_filename)}:{frame.f_lineno} in {code.co_name}"
+            )
         frame = frame.f_back
     return locations
 
@@ -49,6 +55,7 @@ class HostObserver:
             raise ValueError("stack_threshold_ns must be nonnegative")
         self.stack_threshold_ns = stack_threshold_ns
         self._rows = []
+        self._active: dict[int, dict] = {}
         self._guard = threading.Lock()
         self.dropped = 0
 
@@ -62,10 +69,49 @@ class HostObserver:
         """Schedule a measured call on a caller-owned thread pool. Do not wait in SimPy."""
 
         def invoke():
+            tid = threading.get_ident()
+            task = {"name": name, "thread_id": tid, "thread_name": threading.current_thread().name}
             with self.measure(name):
-                return fn(*args, **kwargs)
+                with self._guard:
+                    self._active[tid] = task
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    with self._guard:
+                        del self._active[tid]
 
         return pool.submit(invoke)
+
+    def live_snapshot(self) -> list[dict]:
+        """Sample locations of running submissions without waiting for completion."""
+        if _state.depth:
+            raise RuntimeError("sample from a supervisor outside observed locks")
+        with self._guard:
+            active = self._active.copy()
+        if not active:
+            return []
+        frames = {tid: frame for tid, frame in sys._current_frames().items() if tid in active}
+        now = time.perf_counter_ns()
+        rows = []
+        for tid, task in active.items():
+            frame = frames.get(tid)
+            if frame is None:
+                continue
+            stack = _stack(frame)
+            with self._guard:
+                if self._active.get(tid) is not task:
+                    continue
+            rows.append(
+                dict(
+                    task,
+                    kind="host.live",
+                    clock="host",
+                    pid=os.getpid(),
+                    sampled_ns=now,
+                    stack=stack,
+                )
+            )
+        return rows
 
     @contextmanager
     def measure(self, name: str, *, units: int = 1) -> Iterator[None]:

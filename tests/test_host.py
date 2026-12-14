@@ -166,3 +166,49 @@ def test_native_wait_does_not_block_virtual_clock():
     assert good["thread_id"] != threading.get_ident()
     assert good["clock"] == "host" and "time_s" not in good
     assert good["ok"] and not bad["ok"]
+
+
+def test_live_snapshot_only_exposes_running_calls_on_this_observer():
+    obs, other = HostObserver(), HostObserver()
+    arrived = threading.Barrier(3, timeout=5)
+    release = threading.Event()
+    raw = threading.Lock()
+    lock = obs.wrap_lock("shared", raw)
+
+    def stalled(value):
+        with lock:
+            arrived.wait()
+            assert release.wait(5)
+            return value
+
+    def unrelated():
+        arrived.wait()
+        assert release.wait(5)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            owner = obs.submit(pool, "update", stalled, "private payload")
+            foreign = other.submit(pool, "unrelated", unrelated)
+            arrived.wait()
+            queued = obs.submit(pool, "next", int, 42)
+            assert not obs.snapshot()
+            (sample,) = obs.live_snapshot()
+            assert sample["name"] == "update" and sample["kind"] == "host.live"
+            assert any("in stalled" in loc for loc in sample["stack"])
+            assert "private payload" not in json.dumps(sample)
+            assert not obs.snapshot()
+        finally:
+            release.set()
+        assert owner.result(timeout=5) == "private payload"
+        foreign.result(timeout=5)
+        assert queued.result(timeout=5) == 42
+    assert not obs.live_snapshot()
+    assert [r["name"] for r in obs.snapshot()] == ["shared", "update", "next"]
+
+
+def test_live_snapshot_is_empty_after_failure():
+    obs = HostObserver()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with pytest.raises(ValueError):
+            obs.submit(pool, "bad", int, "invalid").result(timeout=5)
+        assert obs.live_snapshot() == []
