@@ -21,3 +21,7 @@ A manifest is a JSON list. Each job has an argument array `argv`, plus optional 
 Arguments go directly to the child without shell expansion. Run trusted manifests only. Within `argv`, `{python}` selects the queue's interpreter, `{job_dir}` is a unique numbered directory, and `{out}` is a fresh path named `result` inside it. The queue also supplies that path as `SIM_OUTPUT_DIR`. The child decides whether to create a file or directory. Scripts that hardcode a shared path still share it.
 
 Watch the atomic `summary.json` for queued, running, done, failed or cancelled tasks and inspect `0000/run.log` for combined stdout and stderr. The queue continues after a child fails and exits with 1 if any failed. Interrupting the queue terminates its active children and cancels pending work. On POSIX, children run in separate process groups. Jobs do not share a virtual clock.
+
+Open the queue's `index.html` to browse jobs, logs and available
+[fingerprints](reports.md). Reload it to see new completions. For a custom
+job, write its report to `{out}/report` to enable the links.

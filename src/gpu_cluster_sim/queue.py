@@ -14,6 +14,8 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+from .fingerprint import queue_index
+
 
 @dataclass
 class Job:
@@ -84,6 +86,7 @@ def run(jobs: list[Job], output: Path, limit: int) -> int:
         tmp = summary.with_suffix(".tmp")
         tmp.write_text(json.dumps(rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         tmp.replace(summary)
+        queue_index(output, rows)
 
     def finish(i, rc, started):
         state = "failed" if rc else "done"

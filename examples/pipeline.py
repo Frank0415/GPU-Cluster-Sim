@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections import deque
 from contextlib import nullcontext
 from itertools import islice
@@ -12,6 +13,7 @@ from pathlib import Path
 from gpu_cluster_sim import Device, Link, Simulation
 from gpu_cluster_sim.calibration import TimingTable
 from gpu_cluster_sim.inference import InferenceConfig, SGLangServer, VLLMServer
+from gpu_cluster_sim.report import Report
 from gpu_cluster_sim.storage import MooncakeStore
 from gpu_cluster_sim.training import FSDPConfig, LayerSpec, TrainingConfig, TrainingJob
 
@@ -168,6 +170,16 @@ def main():
     parser.add_argument("--lengths", type=int, nargs="+", default=[64, 128, 192, 256] * 2)
     parser.add_argument("--colocate", action="store_true")
     parser.add_argument("--trace", type=Path, help="Write JSON Lines events to a new file.")
+    parser.add_argument(
+        "--report", type=Path, help="New directory for full log, core events and fingerprints"
+    )
+    parser.add_argument(
+        "--window-s", type=float, help="Utilization sampling interval in virtual seconds"
+    )
+    parser.add_argument("--context-s", type=float, help="Seconds before and after each marker")
+    parser.add_argument(
+        "--change", type=float, default=0.25, help="Minimum sustained utilization change"
+    )
     args = parser.parse_args()
     if min(args.ranks, args.window, args.tp, args.dram_mib, *args.lengths) < 1:
         parser.error("counts and capacities must be positive")
@@ -179,7 +191,14 @@ def main():
         parser.error("a single result exceeds DRAM capacity")
     if args.colocate and args.tp > args.ranks:
         parser.error("colocation requires at least one training rank per serving GPU")
-    with args.trace.open("x", encoding="utf-8") if args.trace else nullcontext() as sink:
+    if args.report is None and os.getenv("SIM_OUTPUT_DIR"):
+        args.report = Path(os.environ["SIM_OUTPUT_DIR"]) / "report"
+    report = (
+        Report(args.report, window_s=args.window_s, context_s=args.context_s, change=args.change)
+        if args.report
+        else nullcontext()
+    )
+    with report, args.trace.open("x", encoding="utf-8") if args.trace else nullcontext() as sink:
 
         def record(row):
             sink.write(json.dumps(row) + "\n")

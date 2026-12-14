@@ -81,3 +81,11 @@ gpu-sim-queue -j 2 --out traces/scripts examples/pipeline.py examples/observe_ho
 Use a new output directory for each invocation. The queue fills a slot as soon as a process finishes. Each task has its own log and exit status. See [local queues](docs/queue.md) for parameter grids, working directories and output paths.
 
 A single simulation still advances one clock. The [optional replay index](docs/lookahead.md) speeds up repeated queries about future cache hits and memory demand.
+
+## Inspect a run
+
+Run `python examples/pipeline.py --report traces/first` and open
+`traces/first/index.html`. Filter core events, inspect the global timeline
+and jump to a local view around a switch, a full cache or a sustained
+utilization change. The [report guide](docs/reports.md) describes the full
+compressed log, event thresholds and per-device activity.

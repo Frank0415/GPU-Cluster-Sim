@@ -65,6 +65,8 @@ class TieredStore:
         self.env = sim.env
         self._capacity = {"dram": int(dram_capacity_bytes), "ssd": int(ssd_capacity_bytes)}
         self._used = {"dram": 0, "ssd": 0}
+        if sim.report is not None:
+            self._store_id = sim.report.store()
         self._objects: dict[str, _Object] = {}
         self._generation: dict[str, int] = {}
         self._key_locks: dict[str, simpy.Resource] = {}
@@ -82,6 +84,13 @@ class TieredStore:
         self.spill = spill
         self.restore_to_dram = restore_to_dram
         self.lease_grace_s = _seconds(lease_grace_s)
+
+    def _account(self, tier, delta):
+        self._used[tier] += delta
+        if delta and self.sim.report is not None:
+            self.sim.report.level(
+                f"{self._store_id} {tier.upper()}", self._used[tier], self._capacity[tier]
+            )
 
     @property
     def objects(self) -> Mapping[str, StoragePointer]:
@@ -210,14 +219,14 @@ class TieredStore:
 
     def _spill(self, obj):
         with self._lock(obj.key).request() as lock:
-            self._used["ssd"] += obj.size_bytes
+            self._account("ssd", obj.size_bytes)
             try:
                 yield lock
                 yield from self._transfer("ssd", obj.size_bytes, "spill", obj.key)
             except BaseException:
-                self._used["ssd"] -= obj.size_bytes
+                self._account("ssd", -obj.size_bytes)
                 raise
-            self._used["dram"] -= obj.size_bytes
+            self._account("dram", -obj.size_bytes)
             obj.tier = "ssd"
             self.sim.emit("storage_spill", key=obj.key, size_bytes=obj.size_bytes)
 
@@ -244,7 +253,7 @@ class TieredStore:
                 yield ready
             else:
                 raise RuntimeError(f"insufficient {tier} capacity for {key} ({size} bytes)")
-        self._used[tier] += size
+        self._account(tier, size)
         if self.spill and tier == "dram":
             self._writing.add(key)
 
@@ -264,12 +273,12 @@ class TieredStore:
         try:
             yield from self._transfer(tier, size, "put", key)
         except BaseException:
-            self._used[tier] -= extra
+            self._account(tier, -extra)
             raise
         finally:
             self._publish(key)
         if old:
-            self._used[old.tier] -= old.size_bytes - min(size, credit)
+            self._account(old.tier, -(old.size_bytes - min(size, credit)))
             del self._objects[key]
         generation = self._generation.get(key, 0) + 1
         self._generation[key] = generation
@@ -285,11 +294,11 @@ class TieredStore:
             try:
                 yield from self._transfer("ssd", obj.size_bytes, "restore", key)
             except BaseException:
-                self._used["dram"] -= obj.size_bytes
+                self._account("dram", -obj.size_bytes)
                 raise
             finally:
                 self._publish(key)
-            self._used["ssd"] -= obj.size_bytes
+            self._account("ssd", -obj.size_bytes)
             obj.tier = "dram"
             self.sim.emit("storage_restore", key=key, size_bytes=obj.size_bytes)
         else:
@@ -310,7 +319,7 @@ class TieredStore:
                 yield obj.released
             if deadline > self.env.now:
                 yield self.env.timeout(deadline - self.env.now)
-        self._used[obj.tier] -= obj.size_bytes
+        self._account(obj.tier, -obj.size_bytes)
         del self._objects[key]
         self.sim.emit("storage_remove", key=key, tier=obj.tier, size_bytes=obj.size_bytes)
         return True

@@ -5,11 +5,14 @@ from __future__ import annotations
 import heapq
 import math
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import count
 from typing import Any
 
 import simpy
+
+_active_report = ContextVar("active_report", default=None)
 
 
 def _seconds(value: float) -> float:
@@ -35,6 +38,9 @@ class Simulation:
     def __init__(self, *, trace: Callable[[dict], None] | None = None):
         self.env = simpy.Environment()
         self._trace = trace
+        self.report = _active_report.get()
+        if self.report is not None:
+            self.report.attach(self)
         self._tails: dict[Device, _Job] = {}
         self._ids = count()
 
@@ -43,8 +49,13 @@ class Simulation:
         return self.env.now
 
     def emit(self, kind: str, **fields: Any) -> None:
+        if self._trace is None and self.report is None:
+            return
+        row = {**fields, "time_s": self.now, "kind": kind}
+        if self.report is not None:
+            self.report.record(row)
         if self._trace is not None:
-            self._trace({**fields, "time_s": self.now, "kind": kind})
+            self._trace(row)
 
     def run(self, until: simpy.Event | float | None = None) -> Any:
         """Run to a specific completion, virtual deadline, or queue exhaustion."""
@@ -102,6 +113,8 @@ class Device:
     def __init__(self, sim: Simulation, name: str):
         self.sim = sim
         self.name = name
+        if sim.report is not None:
+            sim.report.device(name)
         self.busy_s = 0.0
 
     def run(self, duration_s: float, op: str, **fields: Any) -> simpy.Event:

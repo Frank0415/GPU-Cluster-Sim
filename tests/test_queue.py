@@ -135,3 +135,13 @@ def test_sigterm_cancels_running_and_waiting_jobs(tmp_path):
     assert "pid" not in rows[1]
     with pytest.raises(ProcessLookupError):
         os.kill(rows[0]["pid"], 0)
+
+
+def test_pipeline_queue_links_reports_and_logs(tmp_path):
+    script = Path(__file__).resolve().parents[1] / "examples/pipeline.py"
+    out = tmp_path / "suite"
+    result = run(out, script)
+    assert result.returncode == 0, result.stderr
+    page = (out / "index.html").read_text()
+    for name in ["0000/run.log", "0000/result/report/index.html", "0000/result/report/core.jsonl"]:
+        assert name in page and (out / name).exists()
