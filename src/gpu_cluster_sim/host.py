@@ -1,0 +1,209 @@
+"""Opt-in host measurements for synchronous Python code and native threads."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, suppress
+from pathlib import Path
+from typing import TypeVar
+
+T = TypeVar("T")
+
+
+class _ThreadState(threading.local):
+    def __init__(self):
+        self.depth = 0
+        self.pending = []
+
+
+_state = _ThreadState()
+
+
+def _stamp():
+    return time.perf_counter_ns(), time.thread_time_ns()
+
+
+def _stack():
+    """Return caller locations without source text, arguments or frame references."""
+    frame = sys._getframe(1)
+    locations = []
+    while frame is not None and len(locations) < 12:
+        code = frame.f_code
+        if code.co_filename != __file__:
+            locations.append(f"{code.co_filename}:{frame.f_lineno} in {code.co_name}")
+        frame = frame.f_back
+    return locations
+
+
+class HostObserver:
+    """Collect completed host spans separately from SimPy events."""
+
+    def __init__(self, *, stack_threshold_ns: int | None = None):
+        if stack_threshold_ns is not None and stack_threshold_ns < 0:
+            raise ValueError("stack_threshold_ns must be nonnegative")
+        self.stack_threshold_ns = stack_threshold_ns
+        self._rows = []
+        self._guard = threading.Lock()
+        self.dropped = 0
+
+    def wrap_lock(self, name: str, lock) -> ObservedLock:
+        """Wrap an existing Lock or RLock before starting its users."""
+        return ObservedLock(self, name, lock)
+
+    def submit(
+        self, pool: ThreadPoolExecutor, name: str, fn: Callable[..., T], /, *args, **kwargs
+    ) -> Future[T]:
+        """Schedule a measured call on a caller-owned thread pool. Do not wait in SimPy."""
+
+        def invoke():
+            with self.measure(name):
+                return fn(*args, **kwargs)
+
+        return pool.submit(invoke)
+
+    @contextmanager
+    def measure(self, name: str, *, units: int = 1) -> Iterator[None]:
+        """Measure a method call. Only successful calls contribute completed units."""
+        if units < 0:
+            raise ValueError("units must be nonnegative")
+        start, cpu = _stamp()
+        ok = False
+        try:
+            yield
+            ok = True
+        finally:
+            end, cpu_end = _stamp()
+            self._record(
+                kind="host.method",
+                name=name,
+                start_ns=start,
+                end_ns=end,
+                wall_ns=end - start,
+                cpu_ns=cpu_end - cpu,
+                ok=ok,
+                units=units if ok else 0,
+            )
+
+    def _record(self, **row):
+        if _state.depth:
+            _state.pending.append((self, row))
+            return
+        if _state.pending:
+            pending, _state.pending = _state.pending, []
+            for observer, deferred in pending:
+                observer._publish(deferred)
+        self._publish(row)
+
+    def _publish(self, row):
+        with suppress(Exception):
+            row.update(
+                clock="host",
+                pid=os.getpid(),
+                thread_id=threading.get_ident(),
+                thread_name=threading.current_thread().name,
+            )
+            threshold = self.stack_threshold_ns
+            longest = max(row["wait_ns"], row["hold_ns"]) if "wait_ns" in row else row["wall_ns"]
+            if threshold is not None and longest >= threshold:
+                with suppress(Exception):
+                    row["stack"] = _stack()
+                if "stack" not in row:
+                    row["stack_unavailable"] = True
+            with self._guard:
+                self._rows.append(row)
+            return
+        with self._guard:
+            self.dropped += 1
+
+    def snapshot(self) -> list[dict]:
+        """Copy completed measurements in publication order."""
+        with self._guard:
+            rows = self._rows.copy()
+        return [dict(r, stack=r["stack"].copy()) if "stack" in r else r.copy() for r in rows]
+
+    def write_jsonl(self, path: str | Path) -> None:
+        """Write completed measurements to a new file outside observed locks."""
+        if _state.depth:
+            raise RuntimeError("export after releasing observed locks")
+        with Path(path).open("x", encoding="utf-8") as stream:
+            stream.writelines(json.dumps(row) + "\n" for row in self.snapshot())
+
+
+class ObservedLock:
+    """Measure outermost holds. Acquire and release on the same thread."""
+
+    def __init__(self, observer, name, lock):
+        self._observer = observer
+        self._name = name
+        self._lock = lock
+        self._local = threading.local()
+
+    def acquire(self, blocking=True, timeout=-1) -> bool:
+        depth = getattr(self._local, "depth", 0)
+        if depth:
+            acquired = self._lock.acquire(blocking, timeout)
+            if acquired:
+                self._local.depth += 1
+            return acquired
+        start = _stamp()
+        contended = None
+        if blocking is True and timeout == -1:
+            acquired = self._lock.acquire(False)
+            contended = not acquired
+            if not acquired:
+                acquired = self._lock.acquire()
+        else:
+            acquired = self._lock.acquire(blocking, timeout)
+        entered = _stamp()
+        if acquired:
+            self._local.span = start, entered, contended
+            self._local.depth = 1
+            _state.depth += 1
+        else:
+            self._finish(start, entered, entered, True, False, False)
+        return acquired
+
+    def _finish(self, start, entered, end, contended, acquired, ok):
+        self._observer._record(
+            kind="host.lock",
+            name=self._name,
+            acquired=acquired,
+            contended=contended,
+            ok=ok,
+            start_ns=start[0],
+            end_ns=end[0],
+            wait_ns=entered[0] - start[0],
+            wait_cpu_ns=entered[1] - start[1],
+            hold_ns=end[0] - entered[0],
+            hold_cpu_ns=end[1] - entered[1],
+        )
+
+    def release(self) -> None:
+        self._release(True)
+
+    def _release(self, ok):
+        depth = getattr(self._local, "depth", 0)
+        if not depth:
+            raise RuntimeError("release requires an acquisition on this thread")
+        if depth > 1:
+            self._lock.release()
+            self._local.depth -= 1
+            return
+        start, entered, contended = self._local.span
+        end = _stamp()
+        self._lock.release()
+        self._local.depth = 0
+        _state.depth -= 1
+        self._finish(start, entered, end, contended, True, ok)
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc, tb):
+        self._release(exc_type is None)
