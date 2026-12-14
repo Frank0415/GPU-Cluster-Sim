@@ -73,7 +73,59 @@ def test_prefetch_is_bounded_and_consumes_each_batch_once(tmp_path):
     assert result["remaining_bytes"] == {"dram": 0, "ssd": 0}
 
 
-def test_oversized_dram_only_result_fails_before_submission(tmp_path):
+@pytest.mark.parametrize("flags", [("--no-ssd",), ("--ssd-mib", "4")])
+def test_oversized_result_fails_before_submission(tmp_path, flags):
     with pytest.raises(subprocess.CalledProcessError) as err:
-        run(tmp_path / "events", "--no-ssd", "--dram-mib", "1")
+        run(tmp_path / "events", *flags, "--dram-mib", "1", "--lengths", "24", "25")
+    assert err.value.returncode == 2
+    assert not (tmp_path / "events").exists()
     assert "single result exceeds DRAM" in err.value.stderr
+
+
+@pytest.mark.parametrize("backend", ["sglang", "vllm"])
+@pytest.mark.parametrize(
+    "dram,ssd,lengths,cached",
+    [
+        (10, 1024, [64, 128, 192, 256] * 2, list(range(8))),
+        (1, 1, [24, 24, 24], []),
+        (2, 1, [24, 40], [1]),
+        (2, 1, [40, 24], [1]),
+        (2, 4, [8, 56, 40, 56], [0]),
+    ],
+)
+def test_tiered_window_preserves_work_and_order(tmp_path, backend, dram, ssd, lengths, cached):
+    path = tmp_path / "events"
+    flags = ["--cached", *map(str, cached)] if cached else []
+    result = run(
+        path,
+        "--backend",
+        backend,
+        "--prefetch",
+        "2",
+        "--dram-mib",
+        str(dram),
+        "--ssd-mib",
+        str(ssd),
+        "--lengths",
+        *map(str, lengths),
+        *flags,
+    )
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    keys = [f"batch/{i}" for i in range(len(lengths))]
+    assert [r["key"] for r in events if r["kind"] == "storage_remove"] == keys
+    assert all(r["outstanding"] <= 2 for r in events if r["kind"] == "prefetch")
+    transfers = [r for r in events if r["kind"] == "transfer.start"]
+    assert sorted(r["key"] for r in transfers if r["op"] == "download") == keys
+    assert sorted(r["key"] for r in transfers if r["op"] == "upload") == [
+        k for i, k in enumerate(keys) if i not in cached
+    ]
+    tokens = sum(lengths) + 8 * len(lengths)
+    assert result["steps"] == len(lengths)
+    assert result["tokens"] == tokens
+    uploaded = tokens - sum(lengths[i] + 8 for i in cached)
+    assert result["fabric_bytes"] == (tokens + uploaded) * 32768 + len(lengths) * 30_000_000
+    assert result["remaining_bytes"] == {"dram": 0, "ssd": 0}
+    if lengths == [24, 24, 24]:
+        assert any(e["kind"] == "producer_blocked" for e in events)
+    if lengths == [24, 40]:
+        assert [e["key"] for e in events if e["kind"] == "storage_put"] == keys

@@ -21,7 +21,9 @@ The [example controller](examples/pipeline.py) submits up to four requests, stor
 
 The default example finishes eight steps with 1,344 tokens. Both storage tiers end empty. Increase `--dram-mib` to 64 to avoid spills, or set `--window 1` to remove producer lookahead. Use a new path for each trace. Each JSON line records a virtual timestamp, event kind and operation fields.
 
-Use `--no-ssd` or `--ssd-mib 0` for a DRAM-only run. The controller reserves space before starting inference and waits for training to release a batch when the next result would exceed capacity. Each result must fit in DRAM on its own.
+Use `--no-ssd` or `--ssd-mib 0` for a DRAM-only run. Every result must fit in DRAM on its own, even with SSD enabled. The controller counts in-flight results against the window before starting inference.
+
+If the window would exceed DRAM, the controller starts the next batch only when all earlier results could fit on SSD as whole objects. Otherwise it waits for training to release a batch. When the window spans both tiers, a future cache hit waits for earlier writes before publishing. This conservative policy can leave some storage unused.
 
 ```sh
 python examples/pipeline.py --no-ssd --cached 0 2 --prefetch 2

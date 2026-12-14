@@ -68,7 +68,8 @@ class TieredStore:
         self._objects: dict[str, _Object] = {}
         self._generation: dict[str, int] = {}
         self._key_locks: dict[str, simpy.Resource] = {}
-        self._admission = simpy.Resource(self.env, capacity=1)
+        self._spill_done: simpy.Event | None = None
+        self._reads: dict[simpy.resources.resource.Request, simpy.Event] = {}
         self._writing: set[str] = set()
         self._published = self.env.event()
         self._links = {"dram": dram_link, "ssd": ssd_link}
@@ -165,8 +166,16 @@ class TieredStore:
 
     def _locked(self, operation, key, *args):
         with self._lock(key).request() as request:
-            yield request
-            return (yield from operation(key, *args))
+            # A granted request owns the key even before its process resumes.
+            if operation == self._get:
+                self._reads[request] = self.env.event()
+            try:
+                yield request
+                return (yield from operation(key, *args))
+            finally:
+                done = self._reads.pop(request, None)
+                if done is not None:
+                    done.succeed()
 
     def _transfer(self, tier, size, operation, key):
         link = self._links[tier]
@@ -176,22 +185,30 @@ class TieredStore:
                 yield link.transfer(size, operation, key=key)
 
     def _victim(self):
+        pending = []
         for obj in self._objects.values():
             if (
                 obj.tier == "dram"
                 and not obj.readers
                 and obj.lease_until + self.lease_grace_s <= self.env.now
-                and not self._lock(obj.key).count
                 and obj.size_bytes <= self.free_bytes["ssd"]
             ):
-                return obj
-        return None
+                lock = self._lock(obj.key)
+                # A queued operation may already be next in line at release.
+                requests = lock.users or lock.queue
+                if not requests:
+                    return obj, None
+                if requests[0] in self._reads:
+                    pending.append(self._reads[requests[0]])
+        if self._writing:
+            pending.append(self._published)
+        return None, self.env.any_of(pending) if pending else None
 
     def _spill(self, obj):
         with self._lock(obj.key).request() as lock:
-            yield lock
             self._used["ssd"] += obj.size_bytes
             try:
+                yield lock
                 yield from self._transfer("ssd", obj.size_bytes, "spill", obj.key)
             except BaseException:
                 self._used["ssd"] -= obj.size_bytes
@@ -203,21 +220,29 @@ class TieredStore:
     def _reserve(self, tier, size, key):
         if tier not in self._capacity or size < 0:
             raise ValueError("invalid storage tier or size")
-        with self._admission.request() as admission:
-            yield admission
-            while size > self.free_bytes[tier]:
-                if tier == "dram" and self.spill and size <= self._capacity[tier]:
-                    victim = self._victim()
-                    if victim is not None:
-                        yield from self._spill(victim)
-                        continue
-                    if self._writing:
-                        yield self._published
-                        continue
+        # SimPy runs the capacity check and reservation atomically until a yield.
+        # Only spills serialize. A wait never blocks unrelated admissions.
+        while size > self.free_bytes[tier]:
+            if tier != "dram" or not self.spill or size > self._capacity[tier]:
                 raise RuntimeError(f"insufficient {tier} capacity for {key} ({size} bytes)")
-            self._used[tier] += size
-            if tier == "dram":
-                self._writing.add(key)
+            if self._spill_done is not None:
+                yield self._spill_done
+                continue
+            victim, ready = self._victim()
+            if victim is not None:
+                self._spill_done = self.env.event()
+                try:
+                    yield from self._spill(victim)
+                finally:
+                    self._spill_done.succeed()
+                    self._spill_done = None
+            elif ready is not None:
+                yield ready
+            else:
+                raise RuntimeError(f"insufficient {tier} capacity for {key} ({size} bytes)")
+        self._used[tier] += size
+        if tier == "dram":
+            self._writing.add(key)
 
     def _publish(self, key):
         if key in self._writing:

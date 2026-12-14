@@ -77,3 +77,69 @@ def test_storage_queue_depth_limits_concurrency():
     sim.run(store.batch_put([("a", 10), ("b", 10)]))
     assert sim.now == 4
     assert [e["time_s"] for e in trace if e["kind"] == "transfer.start"] == [0, 2]
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_read_in_progress_can_spill_after_read_without_blocking_other_tier(restore):
+    sim = Simulation()
+    ram = Link(sim, "ram", 10)
+    disk = Link(sim, "disk", 10)
+    store = TieredStore(
+        sim, dram_capacity_bytes=10, ssd_capacity_bytes=12, dram_link=ram, ssd_link=disk
+    )
+    sim.run(store.put("old", 10))
+    read = store.get("old", restore=restore)
+    pending = store.put("new", 10)
+
+    # An unrelated write can finish during the read, even with an admission pending.
+    sim.run(until=1.1)
+    sim.run(store.put("other", 2, tier="ssd"))
+    assert not read.triggered and not pending.triggered
+    assert sim.run(pending).tier == "dram"
+    assert read.value.tier == "dram"
+    assert store.objects["old"].tier == "ssd"
+    assert store.used_bytes == {"dram": 10, "ssd": 12}
+    assert sim.now == pytest.approx(4)
+
+
+def test_read_cannot_make_an_oversized_spill_fit():
+    sim = Simulation()
+    store = TieredStore(
+        sim, dram_capacity_bytes=10, ssd_capacity_bytes=9, dram_link=Link(sim, "ram", 10)
+    )
+    sim.run(store.put("old", 10))
+    read = store.get("old", restore=False)
+    with pytest.raises(RuntimeError, match="insufficient dram"):
+        sim.run(store.put("new", 1))
+    assert not read.triggered
+    assert sim.run(read).tier == "dram"
+    assert store.used_bytes == {"dram": 10, "ssd": 0}
+
+
+def test_concurrent_writers_recheck_space_after_shared_read():
+    sim = Simulation()
+    store = TieredStore(
+        sim, dram_capacity_bytes=10, ssd_capacity_bytes=10, dram_link=Link(sim, "ram", 10)
+    )
+    sim.run(store.put("old", 10))
+    read = store.get("old", restore=False)
+    writes = store.batch_put([("one", 4), ("two", 6)])
+    sim.run(writes)
+    assert read.value.key == "old"
+    assert store.used_bytes == {"dram": 10, "ssd": 10}
+    assert store.objects["old"].tier == "ssd"
+
+
+def test_spill_reserves_disk_bytes_without_blocking_independent_dram_write():
+    sim = Simulation()
+    store = TieredStore(
+        sim, dram_capacity_bytes=12, ssd_capacity_bytes=10, ssd_link=Link(sim, "disk", 10)
+    )
+    sim.run(store.put("old", 10))
+    pending = store.put("large", 10)
+    sim.run(until=0.1)
+    assert store.free_bytes == {"ssd": 0, "dram": 2}
+    sim.run(store.put("small", 2))
+    assert sim.now == 0.1
+    assert sim.run(pending).tier == "dram"
+    assert store.used_bytes == {"dram": 12, "ssd": 10}

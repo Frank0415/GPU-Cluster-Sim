@@ -23,7 +23,13 @@ def result_bytes(length):
     return (length + OUTPUT_TOKENS) * BYTES_PER_TOKEN
 
 
+def exceeds_dram(args):
+    return any(result_bytes(n) > (args.dram_mib << 20) for n in args.lengths)
+
+
 def run_pipeline(args, trace=None):
+    if exceeds_dram(args):
+        raise ValueError("a single result exceeds DRAM capacity")
     sim = Simulation(trace=trace)
     timings = TimingTable.from_csv(args.timings)
     workers = [Device(sim, f"trainer-{i}") for i in range(args.ranks)]
@@ -35,10 +41,11 @@ def run_pipeline(args, trace=None):
     fabric = Link(sim, "fabric", bandwidth_Bps=25e9, latency_s=5e-6)
     disk = Link(sim, "nvme", bandwidth_Bps=3e9, latency_s=100e-6)
     capacity = args.dram_mib << 20
+    disk_capacity = args.ssd_mib << 20
     store = MooncakeStore(
         sim,
         dram_capacity_bytes=capacity,
-        ssd_capacity_bytes=args.ssd_mib << 20,
+        ssd_capacity_bytes=disk_capacity,
         spill=bool(args.ssd_mib),
         dram_link=Link(sim, "dram", bandwidth_Bps=50e9),
         ssd_link=disk,
@@ -67,26 +74,28 @@ def run_pipeline(args, trace=None):
 
     cached = set(args.cached)
 
-    def produce(i, length):
+    def produce(i, length, earlier):
         key = f"batch/{i}"
         if i in cached:
-            yield store.put(key, result_bytes(length), metadata={"tokens": length + OUTPUT_TOKENS})
-            sim.emit("cache_hit", key=key)
-            return key
-        ids = range(length)
-        if isinstance(server, VLLMServer):
-            results = yield server.generate(
-                [{"prompt_token_ids": ids}], {"max_tokens": OUTPUT_TOKENS}
-            )
-            result = results[0]
+            tokens = length + OUTPUT_TOKENS
         else:
-            result = yield server.generate(
-                input_ids=ids, sampling_params={"max_new_tokens": OUTPUT_TOKENS}
-            )
-        tokens = result.prompt_tokens + len(result.output_tokens)
-        size = tokens * BYTES_PER_TOKEN
-        yield fabric.transfer(size, "upload", key=key)
-        yield store.put(key, size, metadata={"tokens": tokens})
+            ids = range(length)
+            if isinstance(server, VLLMServer):
+                results = yield server.generate(
+                    [{"prompt_token_ids": ids}], {"max_tokens": OUTPUT_TOKENS}
+                )
+                result = results[0]
+            else:
+                result = yield server.generate(
+                    input_ids=ids, sampling_params={"max_new_tokens": OUTPUT_TOKENS}
+                )
+            tokens = result.prompt_tokens + len(result.output_tokens)
+            yield fabric.transfer(tokens * BYTES_PER_TOKEN, "upload", key=key)
+        if earlier:
+            yield sim.env.all_of(earlier)
+        yield store.put(key, tokens * BYTES_PER_TOKEN, metadata={"tokens": tokens})
+        if i in cached:
+            sim.emit("cache_hit", key=key)
         return key
 
     def download(produced):
@@ -103,11 +112,13 @@ def run_pipeline(args, trace=None):
             while len(pending) < args.window and issued < len(args.lengths):
                 length = args.lengths[issued]
                 size = result_bytes(length)
-                # Count results still in inference as well as completed writes.
-                if not args.ssd_mib and reserved + size > capacity:
+                # If the window exceeds DRAM, all older objects must fit on disk.
+                if reserved + size > capacity and reserved > disk_capacity:
                     sim.emit("producer_blocked", reserved=reserved, requested=size)
                     break
-                pending.append(sim.env.process(produce(issued, length)))
+                # A future hit must not take the only landing space for the head.
+                earlier = tuple(pending) if reserved + size > max(capacity, disk_capacity) else ()
+                pending.append(sim.env.process(produce(issued, length, earlier)))
                 reserved += size
                 issued += 1
 
@@ -164,7 +175,7 @@ def main():
         parser.error("SSD capacity and prefetch depth must be non-negative")
     if any(i < 0 or i >= len(args.lengths) for i in args.cached):
         parser.error("cached index outside the workload")
-    if not args.ssd_mib and max(map(result_bytes, args.lengths)) > args.dram_mib << 20:
+    if exceeds_dram(args):
         parser.error("a single result exceeds DRAM capacity")
     if args.colocate and args.tp > args.ranks:
         parser.error("colocation requires at least one training rank per serving GPU")
