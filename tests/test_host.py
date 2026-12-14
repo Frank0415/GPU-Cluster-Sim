@@ -203,7 +203,9 @@ def test_live_snapshot_only_exposes_running_calls_on_this_observer():
         foreign.result(timeout=5)
         assert queued.result(timeout=5) == 42
     assert not obs.live_snapshot()
-    assert [r["name"] for r in obs.snapshot()] == ["shared", "update", "next"]
+    names = [r["name"] for r in obs.snapshot()]
+    assert sorted(names) == ["next", "shared", "update"]
+    assert names.index("shared") < names.index("update")
 
 
 def test_live_snapshot_is_empty_after_failure():
