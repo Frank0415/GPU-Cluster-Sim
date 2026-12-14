@@ -253,3 +253,41 @@ def test_export_keeps_clock_domains_separate(tmp_path):
     assert any("in test_export_keeps_clock_domains_separate" in loc for loc in call["stack"])
     with pytest.raises(FileExistsError):
         obs.write_jsonl(output)
+
+
+def test_bounded_records_and_drain_preserve_drop_count():
+    obs = HostObserver(max_records=2)
+    for name in ["a", "b", "c"]:
+        with obs.measure(name):
+            pass
+    assert [r["name"] for r in obs.snapshot()] == ["b", "c"]
+    assert [r["name"] for r in obs.drain()] == ["b", "c"]
+    assert obs.snapshot() == [] and obs.dropped == 1
+    with obs.measure("d"):
+        pass
+    assert [r["name"] for r in obs.drain()] == ["d"]
+    assert obs.dropped == 1
+    with pytest.raises(ValueError):
+        HostObserver(max_records=0)
+
+
+def test_drain_during_concurrent_submission_does_not_lose_or_repeat_calls():
+    obs = HostObserver(max_records=None)
+    gate = threading.Barrier(5, timeout=5)
+
+    def produce(worker):
+        for i in range(20):
+            with obs.measure(f"{worker}/{i}"):
+                pass
+            if i == 9:
+                gate.wait()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = [pool.submit(produce, i) for i in range(4)]
+        gate.wait()
+        rows = obs.drain()
+        for job in jobs:
+            job.result(timeout=5)
+    rows.extend(obs.drain())
+    assert len(rows) == 80 and obs.dropped == 0
+    assert {r["name"] for r in rows} == {f"{i}/{j}" for i in range(4) for j in range(20)}

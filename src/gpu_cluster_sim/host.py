@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
@@ -50,11 +51,13 @@ def _stack(frame=None):
 class HostObserver:
     """Collect completed host spans separately from SimPy events."""
 
-    def __init__(self, *, stack_threshold_ns: int | None = None):
+    def __init__(self, *, stack_threshold_ns: int | None = None, max_records: int | None = 65_536):
         if stack_threshold_ns is not None and stack_threshold_ns < 0:
             raise ValueError("stack_threshold_ns must be nonnegative")
         self.stack_threshold_ns = stack_threshold_ns
-        self._rows = []
+        if max_records is not None and max_records < 1:
+            raise ValueError("max_records must be positive or None")
+        self._rows: deque[dict] = deque(maxlen=max_records)
         self._active: dict[int, dict] = {}
         self._guard = threading.Lock()
         self.dropped = 0
@@ -162,6 +165,8 @@ class HostObserver:
                 if "stack" not in row:
                     row["stack_unavailable"] = True
             with self._guard:
+                if len(self._rows) == self._rows.maxlen:
+                    self.dropped += 1
                 self._rows.append(row)
             return
         with self._guard:
@@ -170,12 +175,21 @@ class HostObserver:
     def snapshot(self) -> list[dict]:
         """Copy completed measurements in publication order."""
         with self._guard:
-            rows = self._rows.copy()
+            rows = list(self._rows)
         return [dict(r, stack=r["stack"].copy()) if "stack" in r else r.copy() for r in rows]
+
+    def drain(self) -> list[dict]:
+        """Take all published rows. Workers can continue while the caller persists this batch."""
+        with self._guard:
+            batch = self._rows
+            self._rows = deque(maxlen=batch.maxlen)
+        return list(batch)
 
     def method_stats(self, name: str) -> dict:
         """Summarize completed calls over the first start to last finish interval."""
-        rows = [r for r in self.snapshot() if r["kind"] == "host.method" and r["name"] == name]
+        with self._guard:
+            published = list(self._rows)
+        rows = [r for r in published if r["kind"] == "host.method" and r["name"] == name]
         if not rows:
             raise KeyError(name)
         elapsed = max(r["end_ns"] for r in rows) - min(r["start_ns"] for r in rows)
