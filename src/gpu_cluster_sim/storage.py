@@ -310,6 +310,8 @@ class TieredStore:
         obj = self._objects.get(key)
         if obj is None:
             return False
+        if force and obj.readers:
+            raise RuntimeError(f"cannot force removal during an active read of {key}")
         deadline = obj.lease_until + self.lease_grace_s
         if not force and (obj.readers or deadline > self.env.now):
             self.sim.emit("storage_remove_deferred", key=key)
