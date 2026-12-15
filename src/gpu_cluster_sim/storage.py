@@ -287,6 +287,73 @@ class TieredStore:
         self.sim.emit("storage_put", key=key, tier=tier, size_bytes=size, generation=generation)
         return self._pointer(obj)
 
+    def compact(
+        self,
+        ref: StoragePointer,
+        size_bytes: int,
+        link: Link,
+        *,
+        reuse_read: bool = False,
+        headroom_bytes: int = 0,
+    ) -> simpy.events.Process:
+        """Stage a smaller DRAM copy. Return its pointer or None on a conflict."""
+        if link.sim is not self.sim:
+            raise ValueError("link belongs to another simulation")
+        if not isinstance(size_bytes, int) or not 0 < size_bytes < ref.size_bytes:
+            raise ValueError("new size must be positive and smaller than the original")
+        if not isinstance(headroom_bytes, int) or headroom_bytes < 0:
+            raise ValueError("invalid headroom")
+        return self.env.process(self._compact(ref, size_bytes, link, reuse_read, headroom_bytes))
+
+    def _can_replace(self, ref):
+        obj = self._objects.get(ref.key)
+        lock = self._key_locks.get(ref.key)
+        return (
+            obj is not None
+            and obj.tier == "dram"
+            and obj.generation == ref.generation
+            and obj.size_bytes == ref.size_bytes
+            and not obj.readers
+            and obj.lease_until + self.lease_grace_s <= self.env.now
+            and not (lock and (lock.count or lock.queue))
+        )
+
+    def _compact(self, ref, size, link, reuse_read, headroom):
+        if self.free_bytes["dram"] < size + headroom or not self._can_replace(ref):
+            return None
+        # Never evict demand data for a speculative copy. Both generations
+        # count against DRAM until the atomic commit or rollback.
+        self._account("dram", size)
+        committed = False
+        try:
+            if not reuse_read:
+                try:
+                    snapshot = yield self.get(ref.key, restore=False)
+                except KeyError:
+                    return None
+                if snapshot.generation != ref.generation:
+                    return None
+                yield link.transfer(ref.size_bytes, "compact_read", key=ref.key)
+            yield link.transfer(size, "compact_write", key=ref.key)
+            yield from self._transfer("dram", size, "compact", ref.key)
+            if not self._can_replace(ref):
+                return None
+            obj = self._objects[ref.key]
+            obj.generation += 1
+            self._generation[ref.key] = obj.generation
+            obj.size_bytes = size
+            committed = True
+        finally:
+            self._account("dram", -ref.size_bytes if committed else -size)
+        self.sim.emit(
+            "storage_compact",
+            key=ref.key,
+            generation=obj.generation,
+            old_bytes=ref.size_bytes,
+            size_bytes=size,
+        )
+        return self._pointer(obj)
+
     def _get(self, key, restore):
         obj = self._objects[key]
         if obj.tier == "ssd" and restore:
