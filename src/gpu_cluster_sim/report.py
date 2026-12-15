@@ -15,6 +15,7 @@ from statistics import median
 from .core import _active_report
 
 _ROLES = {
+    "train": "train",
     "forward": "train",
     "backward": "train",
     "optimizer": "train",
