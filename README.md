@@ -89,3 +89,19 @@ Run `python examples/pipeline.py --report traces/first` and open
 and jump to a local view around a switch, a full cache or a sustained
 utilization change. The [report guide](docs/reports.md) describes the full
 compressed log, event thresholds and per-device activity.
+
+## Stream batches to individual ranks
+
+The [streaming example](examples/streaming.py) combines sample-based hardware timing,
+one bounded input queue per rank, binary interval recording and background compaction.
+Run it from the repository root with a fresh output directory.
+
+```sh
+python examples/streaming.py --out traces/independent
+python examples/streaming.py --shared --out traces/shared
+python examples/scaling.py
+```
+
+The first two runs use the same workload and seed. Compare the exposed fetch time
+of each step and the completed byte counts. The [streaming guide](docs/streaming.md)
+explains the timing assumptions, trace format and cleanup checks.
